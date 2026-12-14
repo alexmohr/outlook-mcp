@@ -4,7 +4,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import { login } from "./auth.js";
 import { configPath, getConfig, writeConfig, DEFAULTS } from "./config.js";
-import { createFolder, createMeeting, createRule, deleteRule, flagMail, listRules, RULE_IMPORTANCE, FLAG_STATES, getBusy, getEvents, getMyEmail, listFolders, listMail, MAIL_FOLDERS, markMailRead, moveMail, readMail, sendMail, RECURRENCE_PATTERNS, SHOW_AS, WEEKDAYS } from "./ews.js";
+import { createFolder, createMeeting, createRule, deleteEvent, deleteRule, flagMail, listRules, RULE_IMPORTANCE, FLAG_STATES, getBusy, getEvents, getMyEmail, listFolders, listMail, MAIL_FOLDERS, markMailRead, moveMail, readMail, sendMail, RECURRENCE_PATTERNS, SHOW_AS, WEEKDAYS } from "./ews.js";
 import { findFreeRanges, type WorkingHours } from "./slots.js";
 
 if (process.argv[2] === "init") {
@@ -58,7 +58,7 @@ function fmt(instant: number, timeZone: string): string {
 server.registerTool(
   "get_events",
   {
-    description: "List events in the user's own Outlook calendar between two ISO datetimes (read-only). Recurring series are expanded. If `truncated` is true the 200-event cap was hit: narrow the range.",
+    description: "List events in the user's own Outlook calendar between two ISO datetimes (read-only). Recurring series are expanded (`isRecurring`); use the ids with delete_event or cancel_meeting. If `truncated` is true the 200-event cap was hit: narrow the range.",
     inputSchema: {
       from: z.string().describe("ISO 8601 start, e.g. 2026-11-16T00:00:00Z"),
       to: z.string().describe("ISO 8601 end"),
@@ -230,6 +230,47 @@ server.registerTool(
     try {
       if (!a.attendees?.length) throw new Error("`attendees` with at least one address required (use create_event for appointments/drafts)");
       return await createEvent(a, false);
+    } catch (e) {
+      return fail(e);
+    }
+  },
+);
+
+const deleteEventShape = {
+  id: z.string().min(1).describe("Event id from get_events, create_event or schedule_meeting"),
+  series: z.boolean().optional().describe("Delete the whole recurring series instead of this one occurrence (default false)"),
+};
+
+server.registerTool(
+  "delete_event",
+  {
+    description:
+      "Delete an event from the user's Outlook calendar (moved to Deleted Items). Nothing is sent to anyone: for a " +
+      "meeting the user organised, attendees keep it in their calendars, so use cancel_meeting for that.",
+    inputSchema: deleteEventShape,
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+  },
+  async ({ id, series }) => {
+    try {
+      return text(await deleteEvent(id, { series: series ?? false, sendCancellations: false }));
+    } catch (e) {
+      return fail(e);
+    }
+  },
+);
+
+server.registerTool(
+  "cancel_meeting",
+  {
+    description:
+      "Delete a meeting the user organised AND send cancellations to its attendees. Irreversible for the recipients: " +
+      "only call it for a meeting the user has explicitly approved cancelling.",
+    inputSchema: deleteEventShape,
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+  },
+  async ({ id, series }) => {
+    try {
+      return text(await deleteEvent(id, { series: series ?? false, sendCancellations: true }));
     } catch (e) {
       return fail(e);
     }
