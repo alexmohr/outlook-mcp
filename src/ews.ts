@@ -78,6 +78,9 @@ export async function getBusy(emails: string[], from: number, to: number, includ
 }
 
 export interface EventSummary {
+  id: string;
+  /** Occurrence (or modified occurrence) of a recurring series. */
+  isRecurring: boolean;
   subject: string;
   start: string;
   end: string;
@@ -90,7 +93,7 @@ export interface EventSummary {
 export async function getEvents(from: number, to: number): Promise<{ events: EventSummary[]; truncated: boolean }> {
   const xml = await ews(
     `<m:FindItem Traversal="Shallow"><m:ItemShape><t:BaseShape>Default</t:BaseShape><t:AdditionalProperties>` +
-      ["item:Subject", "calendar:Start", "calendar:End", "calendar:IsAllDayEvent", "calendar:Location", "calendar:Organizer"]
+      ["item:Subject", "calendar:Start", "calendar:End", "calendar:IsAllDayEvent", "calendar:Location", "calendar:Organizer", "calendar:CalendarItemType"]
         .map((f) => `<t:FieldURI FieldURI="${f}"/>`)
         .join("") +
       `</t:AdditionalProperties></m:ItemShape>` +
@@ -100,6 +103,8 @@ export async function getEvents(from: number, to: number): Promise<{ events: Eve
   if (/ResponseClass="Error"/.test(xml)) throw new Error(`EWS error: ${unesc(tag(xml, "MessageText") ?? "unknown")}`);
   const events = blocks(xml, "CalendarItem")
     .map((it) => ({
+      id: attr(it, "ItemId", "Id")!,
+      isRecurring: /^(Occurrence|Exception)$/.test(tag(it, "CalendarItemType") ?? ""),
       subject: unesc(tag(it, "Subject") ?? "(No subject)"),
       start: new Date(utc(tag(it, "Start")!)).toISOString(),
       end: new Date(utc(tag(it, "End")!)).toISOString(),
@@ -263,6 +268,46 @@ export async function createMeeting(m: MeetingInput): Promise<{
     end: new Date(m.end).toISOString(),
     attendees: m.attendees ?? [],
     optionalAttendees: m.optionalAttendees ?? [],
+  };
+}
+
+/**
+ * Delete a calendar event via GetItem + DeleteItem (moved to Deleted Items). With `sendCancellations` the attendees of
+ * a meeting the user organised are notified; otherwise nobody is.
+ */
+export async function deleteEvent(
+  id: string,
+  o: { series: boolean; sendCancellations: boolean },
+): Promise<{ status: "deleted" | "cancellation_sent"; subject: string; start: string; series: boolean }> {
+  const found = await ews(
+    `<m:GetItem><m:ItemShape><t:BaseShape>IdOnly</t:BaseShape><t:AdditionalProperties>` +
+      ["item:Subject", "calendar:Start", "calendar:CalendarItemType", "calendar:IsMeeting", "calendar:MeetingRequestWasSent", "calendar:MyResponseType"]
+        .map((f) => `<t:FieldURI FieldURI="${f}"/>`)
+        .join("") +
+      `</t:AdditionalProperties></m:ItemShape><m:ItemIds><t:ItemId Id="${esc(id)}"/></m:ItemIds></m:GetItem>`,
+  );
+  if (/ResponseClass="Error"/.test(found)) throw ewsError(found);
+  const it = blocks(found, "CalendarItem")[0];
+  if (!it) throw new Error("Not a calendar event");
+  const type = tag(it, "CalendarItemType");
+  // The id of a series master (as returned on creation) would silently remove every occurrence.
+  if (type === "RecurringMaster" && !o.series) {
+    throw new Error("This id is a whole recurring series: set `series` to delete it, or pass the id of one occurrence from get_events");
+  }
+  if (o.sendCancellations && !(tag(it, "IsMeeting") === "true" && tag(it, "MyResponseType") === "Organizer" && tag(it, "MeetingRequestWasSent") === "true")) {
+    throw new Error("Only a meeting you organised and already sent invitations for can be cancelled; use delete_event");
+  }
+  const toMaster = o.series && (type === "Occurrence" || type === "Exception");
+  const xml = await ews(
+    `<m:DeleteItem DeleteType="MoveToDeletedItems" SendMeetingCancellations="${o.sendCancellations ? "SendToAllAndSaveCopy" : "SendToNone"}">` +
+      `<m:ItemIds>${toMaster ? `<t:RecurringMasterItemId OccurrenceId="${esc(id)}"/>` : `<t:ItemId Id="${esc(id)}"/>`}</m:ItemIds></m:DeleteItem>`,
+  );
+  if (!/ResponseClass="Success"/.test(xml) || /ResponseClass="Error"/.test(xml)) throw ewsError(xml);
+  return {
+    status: o.sendCancellations ? "cancellation_sent" : "deleted",
+    subject: unesc(tag(it, "Subject") ?? "(No subject)"),
+    start: new Date(utc(tag(it, "Start")!)).toISOString(),
+    series: toMaster || type === "RecurringMaster",
   };
 }
 
